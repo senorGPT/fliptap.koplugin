@@ -22,7 +22,7 @@ Main submenu:
 
 - **Start / Stop**
 - **One-Tap Test** (checks if the server is reachable locally from KOReader)
-- **Show Controller QR** (opens a QR screen if your KOReader build supports it; otherwise shows the URL)
+- **Show Controller Info** (shows the controller URL + token)
 - **Info** (read-only info + endpoint hit counters)
 - **Settings** (port, bind address, allowed IPs, token, custom logs)
 - **Logs** (only enabled when Custom Logs are enabled)
@@ -73,7 +73,7 @@ It has an interactive menu to:
 - **Different subnets (most common)**: if your PC is `192.168.2.x` but the Kindle is `192.168.5.x`, they may not be able to reach each other. Put both on the same network/subnet.
 - **Guest Wi‑Fi / AP isolation**: some routers block device-to-device traffic. Use the main Wi‑Fi (not guest/IoT).
 - **Firewall / blocked port**: try a different port in **Settings → Set Port** (e.g. 8080). On Kindle, FlipTap also manages iptables rules, but upstream network rules can still block you.
-- **QR display availability**: some KOReader builds may not include a QR widget; FlipTap will show the controller URL instead.
+- **Controller info**: use **Show Controller Info** to see the correct URL + token to use from your phone/PC.
 
 
 

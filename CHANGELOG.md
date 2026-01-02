@@ -25,6 +25,7 @@
 - Server Config: add **Token Validation** toggle (when Off, requests do not require a token).
 - Main menu: reorder so **Settings** appears above **Info**.
 - Clients: track and display per-client endpoint hit counts in the client submenu.
+- Clients: show **First Seen** and **Last Seen** timestamps inside each client IP submenu.
 - Main menu: combine Status + Listening On into a single display row.
 - Main menu: swap **Help** and **Logs**.
 - QR: render ASCII fallback in a compact mode to avoid wrapping on smaller screens.
@@ -32,6 +33,9 @@
 - Controller: allow loading the controller page without a token and enter/store the token in the browser (enables shorter QR and reduces wrapping).
 - QR: add half-block ASCII renderer to reduce QR height.
 - QR: further reduce ASCII QR size (shorter QR URL + minimal quiet zone) to avoid wrapping.
+- UX: remove QR feature; **Show Controller Info** now displays the controller URL + token directly.
+- Refactor: extract controller page HTML and help/bug-report text builders into `fliptap/` modules for readability.
+- Stability: guard the poll loop so request handler errors don’t kill the server loop.
 
 ## 0.1.0
 

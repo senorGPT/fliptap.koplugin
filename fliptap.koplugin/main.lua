@@ -12,6 +12,9 @@ local DataStorage = require("datastorage") -- used throughout KOReader to locate
 local Device = require("device")
 local socket = require("socket")
 
+local ControllerPage = require("fliptap.controller")
+local HelpText = require("fliptap.help")
+
 -- Make sure this plugin directory is on Lua's module search path.
 -- This mirrors the pattern used by many multi-file KOReader plugins (like the example/ plugin),
 -- and avoids "module not found" errors when requiring sibling Lua files (e.g., qrcode.lua).
@@ -59,6 +62,7 @@ local FLIPTAP_STATE = {
     endpoint_clients = nil,
     endpoint_clients_order = nil,
     endpoint_client_last_seen = nil,
+    endpoint_client_first_seen = nil,
     client_hit_counts = nil, -- per-client endpoint hit counters
     -- Best-effort watchdog for the poll loop.
     last_poll_at = 0,
@@ -179,156 +183,45 @@ end
 
 --- Build the controller homepage URL without embedding the token.
 -- Useful for smaller QR codes (user can enter token on the page).
-function PageTurnServer:_controllerUrlNoToken()
-    -- Keep this as short as possible for smaller QR versions.
-    return tostring(self:_baseUrl())
-end
+--- Show the controller connection info (URL + token).
+-- Replaces the old QR screen (more reliable than QR on e-ink devices).
+function PageTurnServer:_showControllerInfo()
+    local url = tostring(self:_baseUrl())
+    local token = tostring(self.token or "")
 
---- Show a QR code for the controller homepage URL.
--- Best-effort: tries to use a KOReader QR widget (varies by KOReader build); falls back to showing the URL.
-function PageTurnServer:_showControllerQRCode()
-    -- Use a short URL for the QR to keep the matrix small (prevents wrapping on KOReader screens).
-    -- The controller page will prompt for/stash the token if needed.
-    local url = self:_controllerUrlNoToken()
-
-    -- Try a few likely widget names (KOReader versions may differ).
-    local candidates = {
-        "ui/widget/qrcode",
-        "ui/widget/qrcodewidget",
-        "ui/widget/qrwidget",
+    local lines = {
+        _("FlipTap Controller Info"),
+        "",
+        _("Controller URL:"),
+        url,
+        "",
+        _("Token:"),
+        token,
+        "",
+        _("Token Validation: ") .. ((self.token_validation_enabled == false) and _("Off") or _("On")),
+        "",
+        _("Examples:"),
+        "GET  " .. url .. "/status?token=" .. token,
+        "POST " .. url .. "/next?token=" .. token,
+        "POST " .. url .. "/prev?token=" .. token,
+        "",
+        _("Header auth:"),
+        "Authorization: Bearer " .. token,
+        "",
+        _("Controller page:"),
+        url .. "/",
     }
 
-    for _, mod in ipairs(candidates) do
-        local ok, QR = pcall(require, mod)
-        if ok and QR then
-            -- Different implementations use different constructors. Try common patterns safely.
-            local ok_new, widget = pcall(function()
-                if type(QR) == "table" and QR.new then
-                    return QR:new{ text = url, title = _("FlipTap Controller") }
-                end
-                if type(QR) == "function" then
-                    return QR{ text = url, title = _("FlipTap Controller") }
-                end
-            end)
-            if ok_new and widget then
-                UIManager:show(widget)
-                return
-            end
-        end
-    end
-
-    -- Fallback: generate a QR matrix + show as ASCII in a TextViewer (best effort).
-    -- Ensure `qrcode.lua` (shipped with this plugin) is reachable via `package.path`.
-    local tried_paths = {}
-    local function add_path(p)
-        if not p or p == "" then return end
-        tried_paths[#tried_paths + 1] = p
-        if not package.path:find(p, 1, true) then
-            package.path = package.path .. ";" .. p
-        end
-    end
-
-    -- 1) Derive from this file's absolute path (when available).
-    do
-        local ok_info, info = pcall(debug.getinfo, 1, "S")
-        if ok_info and info and type(info.source) == "string" then
-            local src = info.source
-            if src:sub(1, 1) == "@" then
-                local p = src:sub(2):gsub("\\", "/")
-                local dir = p:match("^(.*)/[^/]+$") or "."
-                add_path(dir .. "/?.lua")
-            end
-        end
-    end
-
-    -- 2) KOReader layout fallback: `${DataStorage:getDataDir()}/plugins/fliptap.koplugin/?.lua`
-    do
-        local ok_ds, DS = pcall(require, "datastorage")
-        if ok_ds and DS and DS.getDataDir then
-            local base = tostring(DS:getDataDir() or ""):gsub("\\", "/")
-            if base ~= "" then
-                add_path(base .. "/plugins/fliptap.koplugin/?.lua")
-            end
-        end
-    end
-
-    local qr
-    do
-        -- First try regular require.
-        local ok_qr, mod = pcall(require, "qrcode")
-        if ok_qr and mod then
-            qr = mod
-        else
-            -- Then try to load explicitly via dofile from likely locations.
-            local tried_files = {}
-            local function try_dofile(path)
-                if not path or path == "" then return nil end
-                tried_files[#tried_files + 1] = path
-                local ok_df, mod2 = pcall(dofile, path)
-                if ok_df and mod2 then
-                    return mod2
-                end
-                return nil
-            end
-
-            for _, p in ipairs(tried_paths) do
-                -- Convert ".../?.lua" into ".../qrcode.lua"
-                local base = p:gsub("%?%.lua$", "qrcode.lua")
-                local mod2 = try_dofile(base)
-                if mod2 then
-                    qr = mod2
-                    break
-                end
-            end
-
-            if not qr then
-                UIManager:show(InfoMessage:new{
-                    text = _("QR fallback failed (missing qrcode.lua).\n\nOpen this URL:\n")
-                        .. url
-                        .. "\n\n"
-                        .. _("Tried module paths:")
-                        .. "\n"
-                        .. table.concat(tried_paths, "\n")
-                        .. "\n\n"
-                        .. _("Tried files:")
-                        .. "\n"
-                        .. table.concat(tried_files, "\n"),
-                })
-                return
-            end
-        end
-    end
-
-    local ok_mat, mat_or_err = pcall(qr.encode_text, url)
-    if not ok_mat then
-        UIManager:show(InfoMessage:new{
-            text = _("QR fallback failed.\n\nOpen this URL:\n") .. url .. "\n\n" .. tostring(mat_or_err),
-        })
-        return
-    end
-
-    -- Render compact ASCII QR so it fits typical KOReader screen widths without wrapping.
-    local ascii
-    if qr.render_ascii_halfblock then
-        -- Smallest reasonable rendering. Note: very small quiet zones may reduce scan reliability.
-        ascii = qr.render_ascii_halfblock(mat_or_err, { quiet = 0, scale = 1 })
-    else
-        ascii = qr.render_ascii(mat_or_err, { quiet = 0, scale = 1, on = "█", off = " " })
-    end
-
+    local text = table.concat(lines, "\n")
     local ok_tv, TextViewer = pcall(require, "ui/widget/textviewer")
     if ok_tv and TextViewer then
-        local tv = TextViewer:new{
-            title = _("FlipTap QR"),
-            text = ascii .. "\n\n" .. url .. "\n\n" .. _("Token: ") .. tostring(self.token),
-        }
-        UIManager:show(tv)
-        return
+        UIManager:show(TextViewer:new{
+            title = _("Controller Info"),
+            text = text,
+        })
+    else
+        UIManager:show(InfoMessage:new{ text = text })
     end
-
-    UIManager:show(InfoMessage:new{
-        text = ascii .. "\n\n" .. url .. "\n\n" .. _("Token: ") .. tostring(self.token),
-    })
 end
 
 --- Run a local self-test by connecting to this device's server from KOReader itself.
@@ -484,7 +377,26 @@ function PageTurnServer:_buildClientActionsMenuItems(ip)
         local all = self.client_hit_counts or FLIPTAP_STATE.client_hit_counts or {}
         return all[ip] or {}
     end
+    local function fmt_ts(ts)
+        if not ts then return _("(unknown)") end
+        return os.date("%Y-%m-%d %H:%M:%S", ts)
+    end
     return {
+        {
+            text_func = function()
+                local ts = (self.endpoint_client_first_seen or FLIPTAP_STATE.endpoint_client_first_seen or {})[ip]
+                return _("First Seen: ") .. fmt_ts(ts)
+            end,
+            enabled_func = function() return false end,
+        },
+        {
+            text_func = function()
+                local ts = (self.endpoint_client_last_seen or FLIPTAP_STATE.endpoint_client_last_seen or {})[ip]
+                return _("Last Seen: ") .. fmt_ts(ts)
+            end,
+            enabled_func = function() return false end,
+            separator = true,
+        },
         {
             text_func = function()
                 local c = get_counts()
@@ -615,14 +527,22 @@ function PageTurnServer:_recordEndpointClient(peer_ip)
     if not FLIPTAP_STATE.endpoint_client_last_seen then
         FLIPTAP_STATE.endpoint_client_last_seen = {}
     end
+    if not FLIPTAP_STATE.endpoint_client_first_seen then
+        FLIPTAP_STATE.endpoint_client_first_seen = {}
+    end
 
     -- Keep instance view in sync with shared state.
     self.endpoint_clients = FLIPTAP_STATE.endpoint_clients
     self.endpoint_clients_order = FLIPTAP_STATE.endpoint_clients_order
     self.endpoint_client_last_seen = FLIPTAP_STATE.endpoint_client_last_seen
+    self.endpoint_client_first_seen = FLIPTAP_STATE.endpoint_client_first_seen
 
     -- Update last-seen every time
-    self.endpoint_client_last_seen[peer_ip] = os.time()
+    local now = os.time()
+    if not self.endpoint_client_first_seen[peer_ip] then
+        self.endpoint_client_first_seen[peer_ip] = now
+    end
+    self.endpoint_client_last_seen[peer_ip] = now
 
     if not self.endpoint_clients[peer_ip] then
         self.endpoint_clients[peer_ip] = true
@@ -708,89 +628,7 @@ function PageTurnServer:_buildHelpMenuItems()
             keep_menu_open = true,
             callback = function()
                 local ok_tv, TextViewer = pcall(require, "ui/widget/textviewer")
-                local guide = table.concat({
-                    _("FlipTap Usage Guide"),
-                    "",
-                    _("Quick Start:"),
-                    _("1) Open KOReader → Main menu → FlipTap → Start."),
-                    _("2) On your phone/PC, open the controller page (recommended):"),
-                    "   " .. tostring(self:_controllerUrl()),
-                    "",
-                    _("What FlipTap Does:"),
-                    _("FlipTap runs a small HTTP server on your device. When your phone/PC sends requests, FlipTap turns pages in KOReader."),
-                    "",
-                    _("Definitions (common confusion):"),
-                    _(" - Device IP: the IP address of your e-reader on your Wi‑Fi network (what your phone/PC connects to)."),
-                    _(" - Bind address: which network interface FlipTap listens on."),
-                    _("   - 0.0.0.0 (recommended): listen on all interfaces (LAN)."),
-                    _("   - 127.0.0.1: local-only (your phone/PC will NOT be able to connect)."),
-                    _(" - Port: the TCP port FlipTap listens on (default 19078)."),
-                    _(" - Token: your shared secret; requests must include it."),
-                    "",
-                    _("Main Menu Buttons:"),
-                    _(" - Start: starts the HTTP server so your phone/PC can control page turns."),
-                    _(" - Stop: stops the HTTP server."),
-                    _(" - Info: shows your device IP/port/token, endpoint hit counters, and Clients."),
-                    _(" - Settings: server configuration and behavior options."),
-                    _(" - Logs: shows recent FlipTap log lines (if Custom Logs is enabled)."),
-                    _(" - Help: this guide + bug report info."),
-                    "",
-                    _("Controller Page:"),
-                    _(" - Open the controller URL in a browser for big Next/Prev buttons."),
-                    _(" - The controller page counts as “Controller Hits”."),
-                    "",
-                    _("Important Settings:"),
-                    _(" - Server Config: Port/Bind/Allowed IPs/Blocked IPs/Token."),
-                    _(" - One-Tap Test: checks that KOReader can TCP-connect to the listening port (local test)."),
-                    _(" - Show Controller QR: shows a QR code (or ASCII QR) for the controller URL."),
-                    _(" - Custom Logs: toggles in-plugin log storage for the Logs menu."),
-                    _(" - Sleep Behavior: what to do when the device sleeps (default is Stop & Restart On Wake)."),
-                    _(" - Auto Start: start FlipTap automatically when KOReader launches."),
-                    _(" - Save Stats On Stop: writes a stats snapshot JSON file when stopping the server."),
-                    "",
-                    _("Server Config Details:"),
-                    _(" - Allowed IPs: if empty, any IP may connect. If set, only listed IPs may connect."),
-                    _(" - Blocked IPs: always denied (takes priority over Allowed IPs)."),
-                    _(" - Token: keep it private. If leaked, regenerate it."),
-                    "",
-                    _("API endpoints (token required):"),
-                    "   GET/POST /status",
-                    "   POST /next",
-                    "   POST /prev",
-                    "",
-                    _("Token auth methods:"),
-                    "   ?token=YOUR_TOKEN",
-                    "   Authorization: Bearer YOUR_TOKEN",
-                    "",
-                    _("Examples (copy/paste):"),
-                    "   curl \"http://DEVICE_IP:PORT/status?token=TOKEN\"",
-                    "   curl -X POST \"http://DEVICE_IP:PORT/next?token=TOKEN\"",
-                    "   curl -X POST \"http://DEVICE_IP:PORT/prev?token=TOKEN\"",
-                    "",
-                    _("Info → Endpoint Hits / Clients:"),
-                    _(" - Endpoint Hits shows how often each endpoint was called."),
-                    _(" - Clients shows which IPs have hit the server and when they were last seen."),
-                    _(" - Tap a client IP for actions (allow/deny/copy)."),
-                    "",
-                    _("Logs:"),
-                    _(" - Custom Logs must be enabled for Logs to show anything."),
-                    _(" - Use Logs to confirm requests are reaching the device and whether they were accepted/denied."),
-                    "",
-                    _("Save Stats On Stop:"),
-                    _(" - When enabled, FlipTap writes a JSON file when the server stops."),
-                    _(" - Location: KOReader data dir (DataStorage:getDataDir()), filename: fliptap-stats-YYYYMMDD-HHMMSS.json"),
-                    "",
-                    _("Troubleshooting:"),
-                    _(" - If /status works but /next or /prev does nothing, ensure a document is open in the reader."),
-                    _(" - If your phone/PC times out, confirm: same Wi‑Fi, not on a guest network, and Bind address is 0.0.0.0."),
-                    _(" - If you changed Port/Bind/Allowed/Blocked/Token while running, FlipTap restarts the server automatically."),
-                    _(" - If clients list is empty but hits increase, your KOReader build may not expose peer IP; FlipTap may show “unknown”."),
-                    "",
-                    _("Tips:"),
-                    _(" - Keep your token private."),
-                    _(" - If a device cannot connect, check Wi‑Fi guest isolation/firewall."),
-                    _(" - Use Logs and Endpoint Hits/Clients for troubleshooting."),
-                }, "\n")
+                local guide = HelpText.usage_guide(self)
 
                 if ok_tv and TextViewer then
                     UIManager:show(TextViewer:new{
@@ -814,26 +652,7 @@ function PageTurnServer:_buildHelpMenuItems()
                     tail[#tail + 1] = lines[i]
                 end
 
-                local report = table.concat({
-                    _("FlipTap Bug Report"),
-                    "",
-                    _("Please include:"),
-                    _(" - What you expected to happen"),
-                    _(" - What actually happened"),
-                    _(" - Steps to reproduce"),
-                    "",
-                    _("Diagnostics (copy/paste):"),
-                    "running=" .. tostring(FLIPTAP_STATE.running),
-                    "device_ip=" .. tostring(self:_getDeviceIP()),
-                    "bind_addr=" .. tostring(self.bind_addr),
-                    "port=" .. tostring(self.port),
-                    "token_validation=" .. tostring(self.token_validation_enabled),
-                    "autostart=" .. tostring(self.autostart),
-                    "sleep_behavior=" .. tostring(self.sleep_behavior),
-                    "",
-                    _("Recent FlipTap logs:"),
-                    table.concat(tail, "\n"),
-                }, "\n")
+                local report = HelpText.bug_report(self, FLIPTAP_STATE, tail)
 
                 -- Best effort: copy to clipboard if available.
                 local ok_dev, Dev = pcall(require, "device")
@@ -1410,10 +1229,10 @@ function PageTurnServer:_buildSettingsMenuItems()
             end,
         },
         {
-            text = _("Show Controller QR"),
+            text = _("Show Controller Info"),
             keep_menu_open = true,
             callback = function()
-                self:_showControllerQRCode()
+                self:_showControllerInfo()
             end,
             separator = true,
         },
@@ -1516,6 +1335,7 @@ function PageTurnServer:_statsSnapshot()
         endpoint_counts = self.endpoint_counts or {},
         clients = self.endpoint_clients_order or {},
         client_last_seen = self.endpoint_client_last_seen or {},
+        client_first_seen = self.endpoint_client_first_seen or {},
         client_hit_counts = self.client_hit_counts or {},
     }
 end
@@ -1697,6 +1517,9 @@ function PageTurnServer:init()
     if not FLIPTAP_STATE.endpoint_client_last_seen then
         FLIPTAP_STATE.endpoint_client_last_seen = {}
     end
+    if not FLIPTAP_STATE.endpoint_client_first_seen then
+        FLIPTAP_STATE.endpoint_client_first_seen = {}
+    end
     if not FLIPTAP_STATE.client_hit_counts then
         FLIPTAP_STATE.client_hit_counts = {}
     end
@@ -1704,6 +1527,7 @@ function PageTurnServer:init()
     self.endpoint_clients = FLIPTAP_STATE.endpoint_clients
     self.endpoint_clients_order = FLIPTAP_STATE.endpoint_clients_order
     self.endpoint_client_last_seen = FLIPTAP_STATE.endpoint_client_last_seen
+    self.endpoint_client_first_seen = FLIPTAP_STATE.endpoint_client_first_seen
     self.client_hit_counts = FLIPTAP_STATE.client_hit_counts
 
     -- If server is already running, refresh listen socket info for display.
@@ -1825,6 +1649,7 @@ function PageTurnServer:start()
         self.endpoint_clients = FLIPTAP_STATE.endpoint_clients
         self.endpoint_clients_order = FLIPTAP_STATE.endpoint_clients_order
         self.endpoint_client_last_seen = FLIPTAP_STATE.endpoint_client_last_seen
+        self.endpoint_client_first_seen = FLIPTAP_STATE.endpoint_client_first_seen
         return true
     end
 
@@ -1858,11 +1683,13 @@ function PageTurnServer:start()
     FLIPTAP_STATE.endpoint_clients = {}
     FLIPTAP_STATE.endpoint_clients_order = {}
     FLIPTAP_STATE.endpoint_client_last_seen = {}
+    FLIPTAP_STATE.endpoint_client_first_seen = {}
     FLIPTAP_STATE.client_hit_counts = {}
     self.endpoint_counts = FLIPTAP_STATE.endpoint_counts
     self.endpoint_clients = FLIPTAP_STATE.endpoint_clients
     self.endpoint_clients_order = FLIPTAP_STATE.endpoint_clients_order
     self.endpoint_client_last_seen = FLIPTAP_STATE.endpoint_client_last_seen
+    self.endpoint_client_first_seen = FLIPTAP_STATE.endpoint_client_first_seen
     self.client_hit_counts = FLIPTAP_STATE.client_hit_counts
 
     -- Record actual bound socket info for display/debugging
@@ -1965,11 +1792,17 @@ function PageTurnServer:_poll()
     local client = FLIPTAP_STATE.server:accept()
     if client then
         client:settimeout(0.2)
-        self:_handleClient(client)
+        local ok, err = pcall(function()
+            self:_handleClient(client)
+        end)
+        if not ok then
+            self:_log("err", "[fliptap] _handleClient crashed:", tostring(err))
+        end
         pcall(function() client:close() end)
     end
 
     -- reschedule next poll tick
+    -- Always reschedule, even if a handler errored, so the server doesn't "die".
     UIManager:scheduleIn(self.poll_interval_s, FLIPTAP_STATE.poll_task)
 end
 
@@ -2200,200 +2033,7 @@ function PageTurnServer:_handleClient(client)
         self:_incClientCounter(peer_ip or "unknown", "controller")
         self:_log("dbg", "[fliptap] hit / (controller) from:", tostring(peer_ip), "method:", tostring(method))
         self:_log("dbg", "[fliptap] reply 200 to:", tostring(peer_ip))
-        local html = [[<!doctype html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>FlipTap</title>
-  <style>
-    :root {
-      --bg: #0b0f14;
-      --panel: #111827;
-      --panel2: #0f172a;
-      --text: #e5e7eb;
-      --muted: #9ca3af;
-      --accent: #38bdf8;
-      --btn: #1f2937;
-      --btn2: #111827;
-      --border: rgba(255,255,255,0.10);
-      --shadow: 0 10px 30px rgba(0,0,0,0.45);
-      color-scheme: dark;
-    }
-    * { box-sizing: border-box; }
-    html, body { height: 100%; }
-    body {
-      margin: 0;
-      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-      background: radial-gradient(1200px 600px at 20% -10%, rgba(56,189,248,0.20), transparent 60%),
-                  radial-gradient(900px 500px at 90% 0%, rgba(99,102,241,0.18), transparent 55%),
-                  var(--bg);
-      background-repeat: no-repeat;
-      background-attachment: fixed;
-      background-size: cover;
-      color: var(--text);
-    }
-    .wrap {
-      max-width: 520px;
-      margin: 0 auto;
-      padding: 18px 14px 22px;
-    }
-    .card {
-      background: linear-gradient(180deg, rgba(17,24,39,0.92), rgba(15,23,42,0.92));
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 16px;
-      box-shadow: var(--shadow);
-      backdrop-filter: blur(8px);
-    }
-    h1 {
-      margin: 0 0 6px;
-      font-size: 20px;
-      font-weight: 650;
-      letter-spacing: 0.2px;
-    }
-    .sub {
-      margin: 0 0 14px;
-      font-size: 13px;
-      color: var(--muted);
-    }
-    .grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 10px;
-      margin: 10px 0 12px;
-    }
-    button {
-      appearance: none;
-      border: 1px solid var(--border);
-      background: linear-gradient(180deg, rgba(31,41,55,0.95), rgba(17,24,39,0.95));
-      color: var(--text);
-      border-radius: 14px;
-      padding: 14px 12px;
-      font-size: 18px;
-      font-weight: 650;
-      letter-spacing: 0.2px;
-      width: 100%;
-      cursor: pointer;
-      transition: transform 0.05s ease, border-color 0.2s ease;
-      user-select: none;
-      -webkit-tap-highlight-color: transparent;
-    }
-    button:active { transform: scale(0.99); }
-    button.primary {
-      border-color: rgba(56,189,248,0.40);
-      background: linear-gradient(180deg, rgba(56,189,248,0.22), rgba(17,24,39,0.95));
-    }
-    button.secondary {
-      background: linear-gradient(180deg, rgba(17,24,39,0.95), rgba(15,23,42,0.95));
-    }
-    .status {
-      margin-top: 10px;
-      padding: 12px;
-      border-radius: 12px;
-      border: 1px solid var(--border);
-      background: rgba(0,0,0,0.22);
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      color: var(--text);
-      min-height: 44px;
-      white-space: pre-wrap;
-    }
-    .hint {
-      margin-top: 10px;
-      font-size: 12px;
-      color: var(--muted);
-      line-height: 1.35;
-    }
-    @media (max-width: 360px) {
-      .grid { grid-template-columns: 1fr; }
-      button { font-size: 18px; }
-    }
-  </style>
-  <script>
-    function getToken() {
-      const qs = new URLSearchParams(location.search || "");
-      let t = qs.get("token");
-      if (!t) {
-        try { t = localStorage.getItem("fliptap_token") || ""; } catch (e) { t = ""; }
-      }
-      return (t || "").trim();
-    }
-
-    function setToken(t) {
-      t = (t || "").trim();
-      try { localStorage.setItem("fliptap_token", t); } catch (e) {}
-      document.getElementById("token").value = t;
-      updateUi();
-    }
-
-    function authHeaders() {
-      const t = getToken();
-      if (!t) return {};
-      return { "Authorization": "Bearer " + t };
-    }
-
-    function updateUi() {
-      const t = getToken();
-      const ok = !!t;
-      document.getElementById("out").textContent = ok ? "(ready)" : "(enter token above)";
-      for (const id of ["btnPrev","btnNext","btnStatus"]) {
-        const el = document.getElementById(id);
-        if (el) el.disabled = !ok;
-      }
-    }
-
-    async function post(path) {
-      try {
-        const res = await fetch(path, { method: "POST", headers: authHeaders() });
-        const txt = await res.text();
-        document.getElementById("out").textContent = res.status + " " + txt.trim();
-      } catch (e) {
-        document.getElementById("out").textContent = "ERR " + e;
-      }
-    }
-    async function status() {
-      try {
-        const res = await fetch("/status", { method: "GET", headers: authHeaders() });
-        const txt = await res.text();
-        document.getElementById("out").textContent = res.status + " " + txt.trim();
-      } catch (e) {
-        document.getElementById("out").textContent = "ERR " + e;
-      }
-    }
-  </script>
-</head>
-<body onload="updateUi()">
-  <div class="wrap">
-    <div class="card">
-      <h1>FlipTap Controller</h1>
-      <p class="sub">Use this page from your phone/PC to control page turns.</p>
-
-      <div class="status" style="margin-top:0">
-        <div style="margin-bottom:8px; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; font-size: 12px; color: var(--muted);">
-          Token (stored locally in your browser)
-        </div>
-        <div style="display:flex; gap:8px;">
-          <input id="token" type="password" placeholder="Enter token…" style="flex:1; padding:10px 12px; border-radius:12px; border:1px solid var(--border); background:rgba(0,0,0,0.20); color:var(--text);" />
-          <button class="secondary" style="width:auto; padding:10px 12px; font-size:14px;" onclick="setToken(document.getElementById('token').value)">Save</button>
-        </div>
-      </div>
-
-      <div class="grid">
-        <button id="btnPrev" class="secondary" onclick="post('/prev')">Prev</button>
-        <button id="btnNext" class="primary" onclick="post('/next')">Next</button>
-      </div>
-
-      <button id="btnStatus" class="secondary" onclick="status()">Status</button>
-
-      <div id="out" class="status">(loading)</div>
-
-      <div class="hint">
-        Tip: If button presses fail, confirm token validation is enabled on the device, and the token is correct.
-      </div>
-    </div>
-  </div>
-</body>
-</html>]]
+        local html = ControllerPage.html()
         -- Use a very simple HTTP response; browsers will still render it.
         local body = html .. "\n"
         local resp = table.concat({
